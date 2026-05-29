@@ -1,0 +1,16 @@
+Config_B — B: epochs=30, dropout=0.5, batch=32
+==================================================
+
+                precision    recall  f1-score   support
+
+       Hardhat     0.0000    0.0000    0.0000        20
+    No-Hardhat     0.2468    0.9500    0.3918        20
+        No-PPE     0.0000    0.0000    0.0000        20
+No-Safety-Vest     0.3913    0.4500    0.4186        20
+   Safety-Vest     0.0000    0.0000    0.0000        20
+
+      accuracy                         0.2800       100
+     macro avg     0.1276    0.2800    0.1621       100
+  weighted avg     0.1276    0.2800    0.1621       100
+
+Test Accuracy: 0.2800 (28.00%)

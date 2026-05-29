@@ -1,0 +1,16 @@
+SiteGuard AI — Classification Report
+==================================================
+
+                precision    recall  f1-score   support
+
+       Hardhat     0.5769    0.6250    0.6000        24
+    No-Hardhat     0.5588    0.7600    0.6441        50
+        No-PPE     0.6316    0.4800    0.5455        50
+No-Safety-Vest     0.5556    0.2778    0.3704        18
+   Safety-Vest     0.1429    0.1500    0.1463        20
+
+      accuracy                         0.5247       162
+     macro avg     0.4931    0.4586    0.4612       162
+  weighted avg     0.5322    0.5247    0.5152       162
+
+Overall Accuracy: 0.5247 (52.47%)
