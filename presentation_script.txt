@@ -1,0 +1,85 @@
+SiteGuard AI — Presentation Script
+====================================
+
+SLIDE 1 — TITLE
+----------------
+"Hello, we are Group [X] and this is SiteGuard AI — a system that automatically detects
+whether construction workers are wearing proper PPE using image classification."
+
+
+SLIDE 2 — TEAM INTRO
+---------------------
+"Let me introduce our team. I am [name], responsible for [role].
+My teammates are Qayyum who handled data collection, and Fakhri who handled
+model training and evaluation."
+
+
+SLIDE 3 — THE PROBLEM
+----------------------
+"The problem we are solving is PPE compliance on construction sites.
+Currently, checking whether workers wear hardhats and safety vests is done manually,
+which is slow and inconsistent. Our system automates this."
+
+
+SLIDE 4 — OUR APPROACH
+-----------------------
+"Our system works in three steps. First, an image is uploaded.
+Second, our CNN model analyses the image.
+Third, it outputs the PPE class and confidence score."
+
+
+SLIDE 5 — DATASET
+------------------
+"We trained our model using 811 images from the Kaggle SH17 dataset,
+divided into 5 classes — Hardhat, No-Hardhat, Safety-Vest, No-Safety-Vest, and No-PPE.
+You can see sample images from each class here."
+
+
+SLIDE 6 — EXPECTED OUTPUT
+--------------------------
+"This is the expected output of our system. When an image is uploaded,
+the system returns the detected class, a confidence score,
+and whether the worker is compliant or not."
+
+
+SLIDE 7 — HOW WE BUILT IT (CNN)
+--------------------------------
+"The technique we used is a Convolutional Neural Network, or CNN, built from scratch.
+It has 4 convolutional blocks that extract features like edges and shapes from the image,
+then a final layer that classifies into one of 5 classes."
+
+
+SLIDE 8 — THE CODE
+-------------------
+"Here is our actual training code. We trained for 50 epochs with a batch size of 16,
+using the Adam optimizer and a dropout of 0.4 to prevent overfitting.
+We also applied 7 image augmentation techniques to increase our training data variety."
+
+
+SLIDE 9 — RESULTS
+------------------
+"Our model achieved 52.47% overall accuracy on 162 test images.
+The best performing class was No-Hardhat with an F1 score of 0.64.
+Safety-Vest was the weakest at 0.15, mainly due to limited training data for that class."
+
+
+SLIDE 10 — LIVE DEMO
+---------------------
+"Now we will demonstrate the system live. We upload an image of a construction worker,
+and the system will classify their PPE status in real time."
+
+
+SLIDE 11 — CONCLUSION
+----------------------
+"In conclusion, SiteGuard AI successfully classifies PPE compliance using a custom CNN.
+Future improvements include expanding the dataset and adding real-time video detection.
+Thank you, any questions?"
+
+
+====================================
+SUGGESTED SPLIT (3 members):
+
+Naqiuddin  : Slide 1, 2, 7, 8        (intro + technical explanation)
+Qayyum     : Slide 3, 4, 5, 6        (problem + dataset)
+Fakhri     : Slide 9, 10, 11         (results + demo + conclusion)
+====================================

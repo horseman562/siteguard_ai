@@ -1,36 +1,54 @@
 """
 SiteGuard AI - Desktop GUI Application
-PPE Compliance Detection System — Tkinter + matplotlib embedded chart.
+PPE Compliance Detection System — Tkinter + matplotlib chart.
 Run: python src/gui.py
 """
 
 import os
+import io
 import sys
+import json
+import time
+import base64
+import random
 import threading
-import numpy as np
+import requests
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
-from tensorflow import keras
-from tensorflow.keras.preprocessing import image as keras_image
 import matplotlib
 matplotlib.use('TkAgg')
 from matplotlib.figure import Figure
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 
 
-def _resource(relative):
-    """Resolve path for both normal run and PyInstaller bundle."""
-    if hasattr(sys, '_MEIPASS'):
-        return os.path.join(sys._MEIPASS, relative)
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), relative)
+API_URL = 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions'
 
+API_MODEL = 'gemini-flash-lite-latest'
 
-# ── Paths & constants ──────────────────────────────────────────────────────────
-MODEL_PATH  = _resource(os.path.join('models', 'ppe_cnn_model.h5'))
-IMG_SIZE    = (224, 224)
+# Downscale before upload: a phone photo is several MB of base64, and image
+# tokens scale with resolution. 512px is plenty to tell a hardhat from a bare
+# head, and keeps each request well inside the free-tier token budget.
+MAX_IMAGE_PX = 512
+JPEG_QUALITY = 80
+
+# Flash models spend tokens on internal reasoning before answering, and that
+# counts against max_tokens. At 200 the JSON gets cut off mid-string
+# (finish_reason "length"); 800 leaves room for the answer.
+MAX_TOKENS = 800
+
+# Free tier is rate limited per minute, so retry 429s rather than failing.
+MAX_ATTEMPTS   = 4
+RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+# ── Constants ──────────────────────────────────────────────────────────────────
 CLASS_NAMES = ['Hardhat', 'No-Hardhat', 'No-PPE', 'No-Safety-Vest', 'Safety-Vest']
-COMPLIANT   = {'Hardhat', 'Safety-Vest'}
+
+# Classes that indicate a PPE item is PRESENT — used only to colour the chart
+# bars. Deliberately not a compliance test: "Safety-Vest" means a vest is worn,
+# not that the worker is compliant. Compliance requires both items (see
+# _display_result).
+PPE_PRESENT = {'Hardhat', 'Safety-Vest'}
 
 # Color palette
 C_NAVY   = '#1a237e'
@@ -43,13 +61,31 @@ C_GREEN  = '#4caf50'
 C_RED    = '#f44336'
 C_GREY   = '#757575'
 
+# Keyed by (has_hardhat, has_vest) — the advice depends on which items are
+# missing, which a single class label cannot express.
 RECOMMENDATIONS = {
-    'Hardhat':        'Worker is wearing a hardhat. Safety compliance confirmed.',
-    'Safety-Vest':    'Worker is wearing a safety vest. Safety compliance confirmed.',
-    'No-Hardhat':     'ALERT: Worker must wear a hardhat immediately. Head protection is mandatory on site.',
-    'No-Safety-Vest': 'ALERT: Worker must wear a high-visibility safety vest. Visibility protection is required on site.',
-    'No-PPE':         'CRITICAL: Worker is missing both hardhat and safety vest. Full PPE required immediately. Stop work until compliant.',
+    (True,  True):  'Worker is wearing both a hardhat and a safety vest. Safety compliance confirmed.',
+    (False, True):  'ALERT: Worker is wearing a safety vest but NO hardhat. Head protection is mandatory on site.',
+    (True,  False): 'ALERT: Worker is wearing a hardhat but NO high-visibility safety vest. Visibility protection is required on site.',
+    (False, False): 'CRITICAL: Worker is missing both hardhat and safety vest. Full PPE required immediately. Stop work until compliant.',
 }
+
+
+def encode_image_for_api(path, max_px=MAX_IMAGE_PX, quality=JPEG_QUALITY):
+    """Downscale an image and return it as a base64 JPEG data URL."""
+    img = Image.open(path)
+
+    # JPEG has no alpha channel, and PNG screenshots often carry one.
+    if img.mode not in ('RGB', 'L'):
+        img = img.convert('RGB')
+
+    img.thumbnail((max_px, max_px), Image.LANCZOS)
+
+    buf = io.BytesIO()
+    img.save(buf, format='JPEG', quality=quality)
+    b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
+
+    return f'data:image/jpeg;base64,{b64}'
 
 
 class SiteGuardApp:
@@ -62,12 +98,10 @@ class SiteGuardApp:
         self.root.minsize(950, 620)
         self.root.configure(bg=C_BG)
 
-        self.model     = None
         self.img_path  = None
-        self._model_error = ''
+        self.api_key   = tk.StringVar(value=os.environ.get('GEMINI_API_KEY', ''))
 
         self._configure_styles()
-        self._load_model()
         self._build_ui()
 
     # ── Setup ──────────────────────────────────────────────────────────────────
@@ -81,16 +115,6 @@ class SiteGuardApp:
         style.configure('Horizontal.TProgressbar',
                          troughcolor=C_ACCENT, background=C_NAVY, thickness=14)
         style.configure('TSeparator', background=C_ACCENT)
-
-    def _load_model(self):
-        """Attempt to load the trained CNN model from disk."""
-        if os.path.exists(MODEL_PATH):
-            try:
-                self.model = keras.models.load_model(MODEL_PATH)
-            except Exception as exc:
-                self._model_error = str(exc)
-        else:
-            self._model_error = f'Model file not found:\n{MODEL_PATH}\nRun train_scratch.py first.'
 
     # ── UI construction ────────────────────────────────────────────────────────
 
@@ -136,15 +160,26 @@ class SiteGuardApp:
         self._build_right_panel(right)
 
     def _build_left_panel(self, parent):
-        """Upload area, action buttons, and selected file name."""
+        """Upload area, API key input, action buttons, and selected file name."""
         tk.Label(parent, text='Image Upload',
                  bg=C_PANEL, fg=C_NAVY,
                  font=('Segoe UI', 12, 'bold')).pack(pady=(14, 4))
         ttk.Separator(parent, orient='horizontal').pack(fill=tk.X, padx=10)
 
+        # API key entry
+        tk.Label(parent, text='API Key:',
+                 bg=C_PANEL, fg='#616161',
+                 font=('Segoe UI', 8)).pack(anchor=tk.W, padx=14, pady=(10, 2))
+        self.api_entry = tk.Entry(parent, textvariable=self.api_key,
+                                   show='*', font=('Segoe UI', 8),
+                                   bg=C_WHITE, relief=tk.GROOVE, bd=2)
+        self.api_entry.pack(fill=tk.X, padx=14)
+
+        ttk.Separator(parent, orient='horizontal').pack(fill=tk.X, padx=10, pady=10)
+
         # Dashed hint box
-        hint = tk.Frame(parent, bg=C_ACCENT, relief=tk.GROOVE, bd=2, height=90)
-        hint.pack(fill=tk.X, padx=14, pady=14)
+        hint = tk.Frame(parent, bg=C_ACCENT, relief=tk.GROOVE, bd=2, height=80)
+        hint.pack(fill=tk.X, padx=14, pady=(0, 10))
         hint.pack_propagate(False)
         tk.Label(hint,
                  text='Click "Upload Image"\nto select a file\n(.jpg  /  .png)',
@@ -188,7 +223,7 @@ class SiteGuardApp:
         self.image_label.pack(expand=True, fill=tk.BOTH, padx=10, pady=10)
 
     def _build_right_panel(self, parent):
-        """Results panel: status indicator, class, confidence, recommendation, chart."""
+        """Results panel: compliance indicator, recommendation, probability chart."""
         tk.Label(parent, text='Analysis Results',
                  bg=C_PANEL, fg=C_NAVY,
                  font=('Segoe UI', 12, 'bold')).pack(pady=(14, 4))
@@ -205,24 +240,6 @@ class SiteGuardApp:
                                         bg=C_PANEL, fg=C_GREY,
                                         font=('Segoe UI', 11, 'bold'))
         self.indicator_text.pack(side=tk.LEFT, padx=8)
-
-        # Detected class
-        self._label_pair(parent, 'Detected Class:')
-        self.class_label = tk.Label(parent, text='—',
-                                     bg=C_PANEL, fg=C_NAVY,
-                                     font=('Segoe UI', 15, 'bold'))
-        self.class_label.pack(anchor=tk.W, padx=14)
-
-        # Confidence
-        self._label_pair(parent, 'Confidence:', pady=(10, 0))
-        self.conf_label = tk.Label(parent, text='—',
-                                    bg=C_PANEL, fg='#424242',
-                                    font=('Segoe UI', 12))
-        self.conf_label.pack(anchor=tk.W, padx=14)
-        self.conf_bar = ttk.Progressbar(parent, length=290,
-                                         mode='determinate',
-                                         style='Horizontal.TProgressbar')
-        self.conf_bar.pack(padx=14, pady=4, fill=tk.X)
 
         ttk.Separator(parent, orient='horizontal').pack(fill=tk.X, padx=10, pady=6)
 
@@ -255,10 +272,7 @@ class SiteGuardApp:
         bar.pack_propagate(False)
 
         self.status_var = tk.StringVar()
-        self.status_var.set(
-            'Model loaded  |  Ready' if self.model
-            else f'Model not loaded — {self._model_error.splitlines()[0]}'
-        )
+        self.status_var.set('SiteGuard AI  |  Enter API key and upload an image')
         tk.Label(bar, textvariable=self.status_var,
                  bg=C_NAVY2, fg='#e8eaf6',
                  font=('Segoe UI', 9)).pack(side=tk.LEFT, padx=12, pady=4)
@@ -270,10 +284,10 @@ class SiteGuardApp:
         self._fig = Figure(figsize=(3.1, 2.3), dpi=85, facecolor=C_PANEL)
         self._ax  = self._fig.add_subplot(111)
         self._ax.set_facecolor(C_PANEL)
-        self._ax.barh(CLASS_NAMES, [0.0] * NUM_CLASSES, color=C_ACCENT)
+        self._ax.barh(CLASS_NAMES, [0.0] * len(CLASS_NAMES), color=C_ACCENT)
         self._ax.set_xlim(0, 1)
         self._ax.tick_params(labelsize=7)
-        self._ax.set_xlabel('Probability', fontsize=7)
+        self._ax.set_xlabel('Confidence', fontsize=7)
         self._fig.tight_layout(pad=0.8)
 
         self._canvas = FigureCanvasTkAgg(self._fig, master=self.chart_frame)
@@ -283,7 +297,7 @@ class SiteGuardApp:
     def _update_chart(self, probs):
         """Redraw the bar chart with new probability values."""
         self._ax.clear()
-        colors = [C_GREEN if name in COMPLIANT else C_RED for name in CLASS_NAMES]
+        colors = [C_GREEN if name in PPE_PRESENT else C_RED for name in CLASS_NAMES]
         self._ax.barh(CLASS_NAMES, probs, color=colors)
         self._ax.set_xlim(0, 1)
         self._ax.set_facecolor(C_PANEL)
@@ -323,36 +337,212 @@ class SiteGuardApp:
         self.status_var.set(f'Image loaded: {os.path.basename(path)}  |  Click Analyse to run detection')
 
     def _run_analysis(self):
-        """Validate model is ready, then launch prediction in a background thread."""
-        if not self.model:
-            messagebox.showwarning(
-                'Model Not Loaded',
-                f'No trained model found.\n\n{self._model_error}\n\nRun train_scratch.py first.',
-            )
+        """Validate API key is set, then launch the API call in a background thread."""
+        key = self.api_key.get().strip()
+        if not key:
+            messagebox.showwarning('API Key Missing', 'Please enter your API key.')
             return
 
         self.analyse_btn.config(state=tk.DISABLED, text='Analysing...')
-        self.status_var.set('Running CNN inference...')
+        self.status_var.set('Analysing image...')
         self.root.update_idletasks()
 
         threading.Thread(target=self._predict_thread, daemon=True).start()
 
+    def _post_with_retry(self, payload, key):
+        """POST to the API, retrying transient failures with exponential backoff.
+
+        Raises the final HTTPError if every attempt fails.
+        """
+        headers = {'Authorization': f'Bearer {key}', 'Content-Type': 'application/json'}
+
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            resp = requests.post(API_URL, headers=headers, json=payload, timeout=60)
+
+            if resp.status_code not in RETRY_STATUSES:
+                resp.raise_for_status()
+                return resp
+
+            if attempt == MAX_ATTEMPTS:
+                resp.raise_for_status()
+
+            # The API sends Retry-After on rate limits; fall back to backoff + jitter
+            # so repeated clicks don't line up on the same retry schedule.
+            try:
+                delay = float(resp.headers.get('Retry-After', ''))
+            except ValueError:
+                delay = 0.0
+            delay = max(delay, 2 ** (attempt - 1) + random.uniform(0, 0.5))
+
+            self.root.after(
+                0,
+                self.status_var.set,
+                f'API busy ({resp.status_code}) — retry {attempt}/{MAX_ATTEMPTS - 1} '
+                f'in {delay:.1f}s...',
+            )
+            time.sleep(delay)
+
+    @staticmethod
+    def _parse_probabilities(result):
+        """Turn the API's JSON into a normalised probability per class.
+
+        Falls back to the older {"class", "confidence"} shape if the model
+        ignores the distribution format, so a stray response still charts.
+        """
+        raw = result.get('probabilities')
+
+        if not isinstance(raw, dict):
+            # Legacy / degraded response: one class named, rest unknown.
+            pred = str(result.get('class', '')).strip()
+            if pred not in CLASS_NAMES:
+                raise ValueError(f'Unexpected class from API: {pred!r}')
+            conf = float(result.get('confidence', 0.0))
+            spare = max(0.0, 1.0 - conf) / (len(CLASS_NAMES) - 1)
+            return [conf if c == pred else spare for c in CLASS_NAMES]
+
+        probs = []
+        for name in CLASS_NAMES:
+            try:
+                probs.append(max(0.0, float(raw.get(name, 0.0))))
+            except (TypeError, ValueError):
+                probs.append(0.0)
+
+        total = sum(probs)
+        if total <= 0:
+            raise ValueError(f'API returned no usable probabilities: {raw!r}')
+
+        # Models routinely return values summing to 0.97 or 1.03; rescale so the
+        # bars are comparable between runs.
+        return [p / total for p in probs]
+
+    @staticmethod
+    def _parse_ppe_flags(result, pred_class):
+        """Read the two PPE items as independent booleans.
+
+        Compliance needs BOTH, so it cannot be derived from a single class
+        label: "Safety-Vest" says a vest is worn but nothing about the head.
+        Falls back to inferring from the class name, which can never report
+        both items present — a false VIOLATION is the safe way to be wrong.
+        """
+        def flag(key, default):
+            value = result.get(key, None)
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                return value.strip().lower() in ('true', 'yes', '1')
+            return default
+
+        return (
+            flag('hardhat', pred_class in ('Hardhat', 'No-Safety-Vest')),
+            flag('vest', pred_class == 'Safety-Vest'),
+        )
+
     def _predict_thread(self):
-        """Background thread: preprocess image, run model, post result back to main thread."""
+        """Background thread: send image to Gemini API, parse result, update UI."""
         try:
-            img = keras_image.load_img(self.img_path, target_size=IMG_SIZE)
-            arr = np.expand_dims(keras_image.img_to_array(img) / 255.0, axis=0)
-            probs      = self.model.predict(arr, verbose=0)[0]
-            pred_idx   = int(np.argmax(probs))
-            pred_class = CLASS_NAMES[pred_idx]
-            confidence = float(probs[pred_idx]) * 100
-            self.root.after(0, self._display_result, pred_class, confidence, probs)
+            key = self.api_key.get().strip()
+
+            data_url = encode_image_for_api(self.img_path)
+
+            payload = {
+                'model': API_MODEL,
+                'messages': [{
+                    'role': 'user',
+                    'content': [
+                        {
+                            'type': 'image_url',
+                            'image_url': {'url': data_url}
+                        },
+                        {
+                            'type': 'text',
+                            'text': (
+                                'You are a PPE safety inspector for construction sites.\n'
+                                'Assess the person in this image against these classes:\n'
+                                '- Hardhat: wearing a hardhat/helmet\n'
+                                '- Safety-Vest: wearing a safety vest\n'
+                                '- No-Hardhat: NOT wearing a hardhat\n'
+                                '- No-Safety-Vest: has hardhat but NO safety vest\n'
+                                '- No-PPE: no hardhat AND no safety vest\n\n'
+                                'Give a probability for EVERY class, reflecting how '
+                                'likely each one is. They must sum to 1.0. Spread the '
+                                'probability to show genuine uncertainty — do not put '
+                                '1.0 on one class unless the image is unambiguous.\n\n'
+                                'Also report the two PPE items SEPARATELY and literally:\n'
+                                '- hardhat: true only if a rigid hard hat / safety helmet '
+                                'is actually on the person\'s head (a cloth cap or bare '
+                                'head is false)\n'
+                                '- vest: true only if a high-visibility safety vest is '
+                                'being worn\n'
+                                'A person can wear one without the other. Judge each '
+                                'independently of the class probabilities.\n\n'
+                                'Reply with JSON only, no extra text, in exactly this '
+                                'shape. Every <...> is a placeholder you must replace '
+                                'with your own value for THIS image — never copy the '
+                                'placeholder text itself:\n'
+                                '{"reason": "<one short sentence naming what you see on '
+                                'the head and on the torso>", '
+                                '"hardhat": <true or false>, "vest": <true or false>, '
+                                '"probabilities": {"Hardhat": <number>, '
+                                '"No-Hardhat": <number>, "No-PPE": <number>, '
+                                '"No-Safety-Vest": <number>, "Safety-Vest": <number>}}'
+                            )
+                        }
+                    ]
+                }],
+                'max_tokens': MAX_TOKENS,
+            }
+
+            resp = self._post_with_retry(payload, key)
+            content = resp.json()['choices'][0]['message']['content'].strip()
+
+            # Strip markdown code fences if model wraps JSON in ```
+            if content.startswith('```'):
+                content = content.split('```')[1]
+                if content.startswith('json'):
+                    content = content[4:]
+
+            result = json.loads(content)
+            probs = self._parse_probabilities(result)
+
+            # Predicted class is simply the highest-probability one.
+            top = max(range(len(CLASS_NAMES)), key=lambda i: probs[i])
+            pred_class = CLASS_NAMES[top]
+            confidence = probs[top] * 100
+            has_hardhat, has_vest = self._parse_ppe_flags(result, pred_class)
+
+            self.root.after(0, self._display_result, pred_class, confidence,
+                            probs, has_hardhat, has_vest)
+
+        except requests.exceptions.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+
+            if status in (400, 401, 403):
+                msg = (f'Request rejected (HTTP {status}).\n\n'
+                       'Check the API key is correct and active.')
+            elif status == 404:
+                msg = (f'Model not found (HTTP 404).\n\n'
+                       'The model may have been renamed or is unavailable.')
+            elif status == 413:
+                msg = 'Image too large (HTTP 413).\n\nTry a smaller image.'
+            elif status == 429:
+                msg = (f'Quota exhausted (HTTP 429) after {MAX_ATTEMPTS} attempts.\n\n'
+                       'Wait a minute and retry.')
+            elif status in RETRY_STATUSES:
+                msg = (f'Service unavailable (HTTP {status}) — {MAX_ATTEMPTS} attempts failed.\n\n'
+                       'Try again in a few minutes.')
+            else:
+                msg = f'Classification error: {exc}'
+
+            self.root.after(0, self._analysis_error, msg)
+        except requests.exceptions.RequestException as exc:
+            self.root.after(0, self._analysis_error, f'Network error:\n{exc}')
         except Exception as exc:
             self.root.after(0, self._analysis_error, str(exc))
 
-    def _display_result(self, pred_class, confidence, probs):
+    def _display_result(self, pred_class, confidence, probs, has_hardhat, has_vest):
         """Update all result widgets with the inference output (runs on main thread)."""
-        compliant = pred_class in COMPLIANT
+        # Full PPE means both items — a vest alone is still a violation.
+        compliant = has_hardhat and has_vest
 
         if compliant:
             self.indicator_symbol.config(text='✔', fg=C_GREEN)
@@ -361,16 +551,15 @@ class SiteGuardApp:
             self.indicator_symbol.config(text='✘', fg=C_RED)
             self.indicator_text.config(text='VIOLATION', fg=C_RED)
 
-        self.class_label.config(text=pred_class)
-        self.conf_label.config(text=f'{confidence:.1f}%')
-        self.conf_bar['value'] = confidence
-        self.rec_label.config(text=RECOMMENDATIONS.get(pred_class, ''))
+        self.rec_label.config(text=RECOMMENDATIONS[(has_hardhat, has_vest)])
 
         self._update_chart(probs)
 
         self.analyse_btn.config(state=tk.NORMAL, text='Analyse')
         self.status_var.set(
-            f'Result: {pred_class}  |  Confidence: {confidence:.1f}%  |  '
+            f'Hardhat: {"YES" if has_hardhat else "NO"}  |  '
+            f'Vest: {"YES" if has_vest else "NO"}  |  '
+            f'Top class: {pred_class} ({confidence:.1f}%)  |  '
             + ('COMPLIANT' if compliant else 'VIOLATION')
         )
 
@@ -393,24 +582,15 @@ class SiteGuardApp:
 
         self.indicator_symbol.config(text='—', fg=C_GREY)
         self.indicator_text.config(text='Awaiting\nanalysis', fg=C_GREY)
-        self.class_label.config(text='—')
-        self.conf_label.config(text='—')
-        self.conf_bar['value'] = 0
         self.rec_label.config(text='—')
 
-        self._update_chart([0.0] * NUM_CLASSES)
+        self._update_chart([0.0] * len(CLASS_NAMES))
         self.analyse_btn.config(state=tk.DISABLED)
 
-        self.status_var.set(
-            'Model loaded  |  Ready' if self.model
-            else f'Model not loaded — {self._model_error.splitlines()[0]}'
-        )
+        self.status_var.set('SiteGuard AI  |  Ready')
 
 
 # ── Entry point ────────────────────────────────────────────────────────────────
-
-NUM_CLASSES = len(CLASS_NAMES)
-
 
 def main():
     """Launch the SiteGuard AI desktop application."""
